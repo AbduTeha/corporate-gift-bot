@@ -1,21 +1,33 @@
 require("dotenv").config();
-const { Bot, InlineKeyboard } = require("grammy");
+const http = require("http");
+const { Bot, InlineKeyboard, session } = require("grammy");
 const { conversations, createConversation } = require("@grammyjs/conversations");
 const { RESTRICTED_KEYWORDS, GIFT_TYPES } = require("./config");
 
+if (!process.env.BOT_TOKEN) {
+  console.error("ERROR: BOT_TOKEN is missing in your .env file!");
+  process.exit(1);
+}
+
 const bot = new Bot(process.env.BOT_TOKEN);
+
+// Escape special HTML characters so usernames/emails never break Telegram formatting
+function escapeHtml(text = "") {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 function isRestricted(text) {
   const lowerText = text.toLowerCase();
   return RESTRICTED_KEYWORDS.some((word) => lowerText.includes(word));
 }
 
-// Reusable keyboard with just a Back button
 function backKeyboard() {
   return new InlineKeyboard().text("⬅️ Back", "back");
 }
 
-// Builds the multi-select gift keyboard with live checkmarks
 function buildGiftKeyboard(selectedGifts) {
   const kb = new InlineKeyboard();
   GIFT_TYPES.forEach((gift, index) => {
@@ -27,10 +39,12 @@ function buildGiftKeyboard(selectedGifts) {
   return kb;
 }
 
+// 1. Register session + conversations plugins
+bot.use(session({ initial: () => ({}) }));
 bot.use(conversations());
 
+// 2. Step-by-step order form
 async function orderForm(conversation, ctx) {
-  // Store all answers in one object so going back preserves previous choices
   const data = {
     fullName: "",
     companyName: "",
@@ -44,36 +58,13 @@ async function orderForm(conversation, ctx) {
   let step = 1;
 
   while (step <= 7) {
-    // --- STEP 1: Full Name (No Back button on the first question) ---
+    // --- STEP 1: Full Name ---
     if (step === 1) {
       await ctx.reply("Welcome! Let's get your corporate gift inquiry started.\n\n1. What is your full name?");
       const res = await conversation.waitFor("message:text");
       data.fullName = res.message.text.trim();
       step++;
     }
-
-    // --- Forward Lead to Sales Group ---
-  const username = ctx.from?.username ? `@${ctx.from.username}` : "No username";
-  const adminMessage =
-    `📦 **New Corporate Gift Inquiry**\n\n` +
-    `• **Name:** ${data.fullName}\n` +
-    `• **Telegram:** ${username}\n` +
-    `• **Company:** ${data.companyName}\n` +
-    `• **Industry:** ${data.industry}\n` +
-    `• **Gift Sets:** ${data.giftTypes.join(", ")}\n` +
-    `• **Quantity:** ${data.quantity}\n` +
-    `• **Phone:** ${data.phone}\n` +
-    `• **Email:** ${data.email}`;
-
-  if (process.env.ADMIN_CHAT_ID) {
-    try {
-      await ctx.api.sendMessage(process.env.ADMIN_CHAT_ID, adminMessage, {
-        parse_mode: "Markdown",
-      });
-    } catch (err) {
-      console.error("Failed to send order to admin group:", err.message);
-    }
-  }
 
     // --- STEP 2: Company Name ---
     else if (step === 2) {
@@ -83,9 +74,9 @@ async function orderForm(conversation, ctx) {
       );
       const res = await conversation.waitFor(["message:text", "callback_query:data"]);
 
-      if (res.callbackQuery?.data === "back") {
+      if (res.callbackQuery) {
         await res.answerCallbackQuery();
-        step--;
+        if (res.callbackQuery.data === "back") step--;
         continue;
       }
       data.companyName = res.message.text.trim();
@@ -100,19 +91,18 @@ async function orderForm(conversation, ctx) {
       );
       const res = await conversation.waitFor(["message:text", "callback_query:data"]);
 
-      if (res.callbackQuery?.data === "back") {
+      if (res.callbackQuery) {
         await res.answerCallbackQuery();
-        step--;
+        if (res.callbackQuery.data === "back") step--;
         continue;
       }
       data.industry = res.message.text.trim();
 
-      // Check restricted industries
       if (isRestricted(data.companyName) || isRestricted(data.industry)) {
         await ctx.reply(
           "Thank you for reaching out. Unfortunately, due to our company policy, we are unable to provide corporate gift sets for businesses in this industry. We appreciate your understanding."
         );
-        return; // End conversation immediately
+        return;
       }
       step++;
     }
@@ -120,8 +110,8 @@ async function orderForm(conversation, ctx) {
     // --- STEP 4: Multi-Select Gift Sets ---
     else if (step === 4) {
       await ctx.reply(
-        "4. Which gift sets are you interested in?\nTap all that apply, then press **Done ➡️**.",
-        { parse_mode: "Markdown", reply_markup: buildGiftKeyboard(data.giftTypes) }
+        "4. Which gift sets are you interested in?\nTap all that apply, then press <b>Done ➡️</b>.",
+        { parse_mode: "HTML", reply_markup: buildGiftKeyboard(data.giftTypes) }
       );
 
       while (true) {
@@ -151,19 +141,20 @@ async function orderForm(conversation, ctx) {
           const index = parseInt(action.split(":")[1], 10);
           const giftName = GIFT_TYPES[index];
 
-          if (data.giftTypes.includes(giftName)) {
-            // Remove if already selected
-            data.giftTypes = data.giftTypes.filter((g) => g !== giftName);
-          } else {
-            // Add if not selected
-            data.giftTypes.push(giftName);
+          if (giftName) {
+            if (data.giftTypes.includes(giftName)) {
+              data.giftTypes = data.giftTypes.filter((g) => g !== giftName);
+            } else {
+              data.giftTypes.push(giftName);
+            }
           }
 
           await res.answerCallbackQuery();
-          // Update the checkboxes in place
           await res.editMessageReplyMarkup({
             reply_markup: buildGiftKeyboard(data.giftTypes),
           });
+        } else {
+          await res.answerCallbackQuery();
         }
       }
     }
@@ -178,10 +169,13 @@ async function orderForm(conversation, ctx) {
       while (true) {
         const res = await conversation.waitFor(["message:text", "callback_query:data"]);
 
-        if (res.callbackQuery?.data === "back") {
+        if (res.callbackQuery) {
           await res.answerCallbackQuery();
-          step--;
-          break;
+          if (res.callbackQuery.data === "back") {
+            step--;
+            break;
+          }
+          continue;
         }
 
         const parsed = parseInt(res.message.text.trim(), 10);
@@ -203,9 +197,9 @@ async function orderForm(conversation, ctx) {
       });
       const res = await conversation.waitFor(["message:text", "callback_query:data"]);
 
-      if (res.callbackQuery?.data === "back") {
+      if (res.callbackQuery) {
         await res.answerCallbackQuery();
-        step--;
+        if (res.callbackQuery.data === "back") step--;
         continue;
       }
       data.phone = res.message.text.trim();
@@ -224,23 +218,26 @@ async function orderForm(conversation, ctx) {
 
       const res = await conversation.waitFor(["message:text", "callback_query:data"]);
 
-      if (res.callbackQuery?.data === "back") {
+      if (res.callbackQuery) {
         await res.answerCallbackQuery();
-        step--;
+        if (res.callbackQuery.data === "back") {
+          step--;
+          continue;
+        }
+        if (res.callbackQuery.data === "skip_email") {
+          data.email = "Not provided";
+          step++;
+          continue;
+        }
         continue;
       }
 
-      if (res.callbackQuery?.data === "skip_email") {
-        await res.answerCallbackQuery();
-        data.email = "Not provided";
-      } else {
-        data.email = res.message.text.trim();
-      }
+      data.email = res.message.text.trim();
       step++;
     }
   }
 
-  // --- Final Summary ---
+  // --- Final Summary to Customer ---
   const summary =
     `✅ Thank you, ${data.fullName}! We have received your inquiry:\n\n` +
     `• Company: ${data.companyName} (${data.industry})\n` +
@@ -251,6 +248,29 @@ async function orderForm(conversation, ctx) {
     `Our team will contact you shortly!`;
 
   await ctx.reply(summary);
+
+  // --- Forward Lead to Sales Group ---
+  const username = ctx.from?.username ? `@${ctx.from.username}` : "No username";
+  const adminMessage =
+    `📦 <b>New Corporate Gift Inquiry</b>\n\n` +
+    `• <b>Name:</b> ${escapeHtml(data.fullName)}\n` +
+    `• <b>Telegram:</b> ${escapeHtml(username)}\n` +
+    `• <b>Company:</b> ${escapeHtml(data.companyName)}\n` +
+    `• <b>Industry:</b> ${escapeHtml(data.industry)}\n` +
+    `• <b>Gift Sets:</b> ${escapeHtml(data.giftTypes.join(", "))}\n` +
+    `• <b>Quantity:</b> ${data.quantity}\n` +
+    `• <b>Phone:</b> ${escapeHtml(data.phone)}\n` +
+    `• <b>Email:</b> ${escapeHtml(data.email)}`;
+
+  if (process.env.ADMIN_CHAT_ID) {
+    try {
+      await ctx.api.sendMessage(process.env.ADMIN_CHAT_ID, adminMessage, {
+        parse_mode: "HTML",
+      });
+    } catch (err) {
+      console.error("Failed to send order to admin group:", err.message);
+    }
+  }
 }
 
 bot.use(createConversation(orderForm));
@@ -258,17 +278,22 @@ bot.use(createConversation(orderForm));
 bot.command("start", async (ctx) => {
   await ctx.conversation.enter("orderForm");
 });
-// Temporary helper command to find any chat's ID
+
 bot.command("chatid", async (ctx) => {
-  await ctx.reply(`This chat's ID is: \`${ctx.chat.id}\``, { parse_mode: "Markdown" });
+  await ctx.reply(`This chat's ID is: <code>${ctx.chat.id}</code>`, { parse_mode: "HTML" });
 });
-bot.start();
-console.log("Bot is running...");
 
-const http = require("http");
+// Global error handler so the bot logs errors instead of crashing
+bot.catch((err) => {
+  console.error("Bot error:", err.error || err);
+});
+
+// Health-check server for Render
 const PORT = process.env.PORT || 3000;
-
 http.createServer((req, res) => {
   res.writeHead(200);
   res.end("Bot is alive!");
 }).listen(PORT, () => console.log(`Health check server listening on port ${PORT}`));
+
+bot.start();
+console.log("Bot is running...");
