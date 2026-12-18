@@ -52,6 +52,29 @@ async function orderForm(conversation, ctx) {
       step++;
     }
 
+    // --- Forward Lead to Sales Group ---
+  const username = ctx.from?.username ? `@${ctx.from.username}` : "No username";
+  const adminMessage =
+    `📦 **New Corporate Gift Inquiry**\n\n` +
+    `• **Name:** ${data.fullName}\n` +
+    `• **Telegram:** ${username}\n` +
+    `• **Company:** ${data.companyName}\n` +
+    `• **Industry:** ${data.industry}\n` +
+    `• **Gift Sets:** ${data.giftTypes.join(", ")}\n` +
+    `• **Quantity:** ${data.quantity}\n` +
+    `• **Phone:** ${data.phone}\n` +
+    `• **Email:** ${data.email}`;
+
+  if (process.env.ADMIN_CHAT_ID) {
+    try {
+      await ctx.api.sendMessage(process.env.ADMIN_CHAT_ID, adminMessage, {
+        parse_mode: "Markdown",
+      });
+    } catch (err) {
+      console.error("Failed to send order to admin group:", err.message);
+    }
+  }
+
     // --- STEP 2: Company Name ---
     else if (step === 2) {
       await ctx.reply(
@@ -235,6 +258,9 @@ bot.use(createConversation(orderForm));
 bot.command("start", async (ctx) => {
   await ctx.conversation.enter("orderForm");
 });
-
+// Temporary helper command to find any chat's ID
+bot.command("chatid", async (ctx) => {
+  await ctx.reply(`This chat's ID is: \`${ctx.chat.id}\``, { parse_mode: "Markdown" });
+});
 bot.start();
 console.log("Bot is running...");
